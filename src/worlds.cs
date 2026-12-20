@@ -68,6 +68,22 @@ namespace Leopotam.EcsLite {
             }
         }
 #endif
+#if DEBUG && !LEOECSLITE_NO_SANITIZE_CHECKS
+        readonly List<int> _leakedEntities = new List<int> (512);
+
+        internal bool CheckForLeakedEntities () {
+            if (_leakedEntities.Count > 0) {
+                for (int i = 0, iMax = _leakedEntities.Count; i < iMax; i++) {
+                    var entityData = GetRawEntityOffset (_leakedEntities[i]);
+                    if (_entities[entityData + RawEntityOffsets.Gen] > 0 && _entities[entityData + RawEntityOffsets.ComponentsCount] == 0) {
+                        return true;
+                    }
+                }
+                _leakedEntities.Clear ();
+            }
+            return false;
+        }
+#endif
         public EcsWorld (in Config cfg = default) {
             // entities.
             var capacity = cfg.Entities > 0 ? cfg.Entities : Config.EntitiesDefault;
@@ -102,6 +118,9 @@ namespace Leopotam.EcsLite {
         }
 
         public void Destroy () {
+#if DEBUG && !LEOECSLITE_NO_SANITIZE_CHECKS
+            if (CheckForLeakedEntities ()) { throw new Exception ($"Empty entity detected before EcsWorld.Destroy()."); }
+#endif
             if (_destroyed) { return; }
             _destroyed = true;
             for (var i = _entitiesCount - 1; i >= 0; i--) {
@@ -183,6 +202,9 @@ namespace Leopotam.EcsLite {
                 _entities[GetRawEntityOffset (entity) + RawEntityOffsets.Gen] = 1;
             }
 
+#if DEBUG && !LEOECSLITE_NO_SANITIZE_CHECKS
+            _leakedEntities.Add (entity);
+#endif
             _entityDeleting[entity] = false;
             _entityLifetimes[entity] = lifetimeDefinition;
             lifetimeDefinition.Lifetime.AddAction (() => DeleteEntityFromLifetime (entity, lifetimeDefinition));

@@ -151,10 +151,6 @@ namespace Leopotam.EcsLite {
             return !_destroyed;
         }
 
-        public int NewEntity () {
-            return NewEntity (new LifetimeDefinition ());
-        }
-
         public int NewEntity (int parentEntity) {
             return NewEntity (GetEntityLifetime (parentEntity));
         }

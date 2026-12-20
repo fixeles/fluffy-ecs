@@ -72,8 +72,9 @@ dotnet add package JetBrains.Lifetimes
 ## Сущность
 Сама по себе ничего не значит и не существует, является исключительно контейнером для компонентов. Реализована как `int`:
 ```c#
-// Создаем новую сущность в мире.
-int entity = _world.NewEntity ();
+// Создаем Lifetime-владелец и сущность, привязанную к нему.
+var lifetimeDefinition = new LifetimeDefinition ();
+int entity = _world.NewEntity (lifetimeDefinition.Lifetime);
 
 // Любая сущность может быть удалена, при этом сначала все компоненты будут автоматически удалены и только потом энтити будет считаться уничтоженной. 
 world.DelEntity (entity);
@@ -86,8 +87,8 @@ Lifetime entityLifetime = world.GetEntityLifetime (entity);
 int anotherChild = world.NewEntity (entityLifetime);
 
 // Внешний Lifetime позволяет управлять временем жизни группы сущностей извне.
-var lifetimeDefinition = new LifetimeDefinition ();
-int temporary = world.NewEntity (lifetimeDefinition.Lifetime);
+var temporaryLifetime = new LifetimeDefinition ();
+int temporary = world.NewEntity (temporaryLifetime.Lifetime);
 lifetimeDefinition.Terminate (); // temporary будет уничтожена автоматически.
 
 // Удаление родителя рекурсивно уничтожает всех его потомков.
@@ -97,7 +98,7 @@ world.DelEntity (entity);
 world.CopyEntity (srcEntity, dstEntity);
 ```
 
-Сущность может существовать без компонентов. Каждая сущность автоматически получает собственный `Lifetime`. При удалении последнего компонента сущность, как и раньше, уничтожается автоматически.
+Сущность может существовать без компонентов. При создании она обязательно привязывается к переданному `Lifetime` и получает собственный дочерний Lifetime. Корневые сущности создаются только через `NewEntity(Lifetime)`: время их жизни контролируется внешним владельцем. Дочерние сущности можно создавать через `NewEntity(parentEntity)`. При удалении последнего компонента сущность, как и раньше, уничтожается автоматически.
 
 ## Компонент
 Является контейнером для данных пользователя и не должен содержать логику (допускаются минимальные хелперы, но не куски основной логики):
@@ -166,7 +167,8 @@ class TestSystem1 : IEcsInitSystem {
 ## EcsPool
 Является контейнером для компонентов, предоставляет апи для добавления / запроса / удаления компонентов на сущности:
 ```c#
-int entity = world.NewEntity ();
+var lifetimeDefinition = new LifetimeDefinition ();
+int entity = world.NewEntity (lifetimeDefinition.Lifetime);
 EcsPool<Component1> pool = world.GetPool<Component1> (); 
 
 // Add() добавляет компонент к сущности. Если компонент уже существует - будет брошено исключение в DEBUG-версии.
@@ -208,7 +210,8 @@ class WeaponSystem : IEcsInitSystem, IEcsRunSystem {
         _weapons = world.GetPool<Weapon> ();
         
         // Создаем новую сущность для теста.
-        int entity = world.NewEntity ();
+        var lifetimeDefinition = new LifetimeDefinition ();
+        int entity = world.NewEntity (lifetimeDefinition.Lifetime);
         
         // И добавляем к ней компонент "Weapon" - эта сущность должна попасть в фильтр.
         _weapons.Add (entity);
@@ -470,7 +473,8 @@ struct MyComponent : IEcsAutoCopy<MyComponent> {
 Для сохранения ссылки на сущность ее необходимо упаковать в один из специальных контейнеров (`EcsPackedEntity` или `EcsPackedEntityWithWorld`):
 ```c#
 EcsWorld world = new EcsWorld ();
-int entity = world.NewEntity ();
+var lifetimeDefinition = new LifetimeDefinition ();
+int entity = world.NewEntity (lifetimeDefinition.Lifetime);
 EcsPackedEntity packed = world.PackEntity (entity);
 EcsPackedEntityWithWorld packedWithWorld = world.PackEntityWithWorld (entity);
 ...
@@ -519,6 +523,7 @@ class TestWorldEventListener : IEcsWorldEventListener {
 }
 ...
 var world = new EcsWorld ();
+var worldLifetime = new LifetimeDefinition ();
 var listener = new TestWorldEventListener ();
 world.AddEventListener (listener);
 ``` 

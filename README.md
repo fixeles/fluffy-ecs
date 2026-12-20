@@ -49,6 +49,16 @@
 "com.leopotam.ecslite": "https://github.com/Leopotam/ecslite.git#develop",
 ```
 
+## Зависимость JetBrains.Lifetimes
+Для иерархического управления временем жизни используется библиотека `JetBrains.Lifetimes`.
+
+В .NET-проекте установите NuGet-пакет:
+```
+dotnet add package JetBrains.Lifetimes
+```
+
+В Unity добавьте DLL библиотеки `JetBrains.Lifetimes` (сборка для .NET Standard 2.0) в проект, например в `Assets/Plugins`. Ссылка на сборку уже указана в `Leopotam.EcsLite.asmdef`.
+
 ## В виде исходников
 Код так же может быть склонирован или получен в виде архива со страницы релизов.
 
@@ -68,11 +78,26 @@ int entity = _world.NewEntity ();
 // Любая сущность может быть удалена, при этом сначала все компоненты будут автоматически удалены и только потом энтити будет считаться уничтоженной. 
 world.DelEntity (entity);
 
+// Создаем дочернюю сущность. Ее Lifetime будет дочерним для Lifetime родителя.
+int child = world.NewEntity (entity);
+
+// Получаем Lifetime сущности, чтобы создавать сущности в его иерархии.
+Lifetime entityLifetime = world.GetEntityLifetime (entity);
+int anotherChild = world.NewEntity (entityLifetime);
+
+// Внешний Lifetime позволяет управлять временем жизни группы сущностей извне.
+var lifetimeDefinition = new LifetimeDefinition ();
+int temporary = world.NewEntity (lifetimeDefinition.Lifetime);
+lifetimeDefinition.Terminate (); // temporary будет уничтожена автоматически.
+
+// Удаление родителя рекурсивно уничтожает всех его потомков.
+world.DelEntity (entity);
+
 // Компоненты с любой сущности могут быть скопированы на другую. Если исходная или целевая сущность не существует - будет брошено исключение в DEBUG-версии.
 world.CopyEntity (srcEntity, dstEntity);
 ```
 
-> **ВАЖНО!** Сущности не могут существовать без компонентов и будут автоматически уничтожаться при удалении последнего компонента на них.
+Сущность может существовать без компонентов. Каждая сущность автоматически получает собственный `Lifetime`. При удалении последнего компонента сущность, как и раньше, уничтожается автоматически.
 
 ## Компонент
 Является контейнером для данных пользователя и не должен содержать логику (допускаются минимальные хелперы, но не куски основной логики):

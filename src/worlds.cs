@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using JetBrains.Lifetimes;
 
 #if ENABLE_IL2CPP
 using Unity.IL2CPP.CompilerServices;
@@ -42,6 +43,8 @@ namespace Leopotam.EcsLite {
         int _masksCount;
 
         bool _destroyed;
+        LifetimeDefinition[] _entityLifetimes;
+        bool[] _entityDeleting;
 #if DEBUG || LEOECSLITE_WORLD_EVENTS
         List<IEcsWorldEventListener> _eventListeners;
 
@@ -65,27 +68,13 @@ namespace Leopotam.EcsLite {
             }
         }
 #endif
-#if DEBUG && !LEOECSLITE_NO_SANITIZE_CHECKS
-        readonly List<int> _leakedEntities = new List<int> (512);
-
-        internal bool CheckForLeakedEntities () {
-            if (_leakedEntities.Count > 0) {
-                for (int i = 0, iMax = _leakedEntities.Count; i < iMax; i++) {
-                    var entityData = GetRawEntityOffset (_leakedEntities[i]);
-                    if (_entities[entityData + RawEntityOffsets.Gen] > 0 && _entities[entityData + RawEntityOffsets.ComponentsCount] == 0) {
-                        return true;
-                    }
-                }
-                _leakedEntities.Clear ();
-            }
-            return false;
-        }
-#endif
         public EcsWorld (in Config cfg = default) {
             // entities.
             var capacity = cfg.Entities > 0 ? cfg.Entities : Config.EntitiesDefault;
             _entitiesItemSize = RawEntityOffsets.Components + (cfg.EntityComponentsSize > 0 ? cfg.EntityComponentsSize : Config.EntityComponentsSizeDefault);
             _entities = new short[capacity * _entitiesItemSize];
+            _entityLifetimes = new LifetimeDefinition[capacity];
+            _entityDeleting = new bool[capacity];
             capacity = cfg.RecycledEntities > 0 ? cfg.RecycledEntities : Config.RecycledEntitiesDefault;
             _recycledEntities = new int[capacity];
             _entitiesCount = 0;
@@ -113,12 +102,10 @@ namespace Leopotam.EcsLite {
         }
 
         public void Destroy () {
-#if DEBUG && !LEOECSLITE_NO_SANITIZE_CHECKS
-            if (CheckForLeakedEntities ()) { throw new Exception ($"Empty entity detected before EcsWorld.Destroy()."); }
-#endif
+            if (_destroyed) { return; }
             _destroyed = true;
             for (var i = _entitiesCount - 1; i >= 0; i--) {
-                if (_entities[GetRawEntityOffset (i) + RawEntityOffsets.ComponentsCount] > 0) {
+                if (IsEntityAliveInternal (i)) {
                     DelEntity (i);
                 }
             }
@@ -146,16 +133,40 @@ namespace Leopotam.EcsLite {
         }
 
         public int NewEntity () {
+            return NewEntity (new LifetimeDefinition ());
+        }
+
+        public int NewEntity (int parentEntity) {
+            return NewEntity (GetEntityLifetime (parentEntity));
+        }
+
+        public int NewEntity (Lifetime lifetime) {
+            if (!lifetime.IsAlive) {
+                throw new Exception ("Cant create entity with terminated lifetime.");
+            }
+            return NewEntity (new LifetimeDefinition (lifetime));
+        }
+
+        int NewEntity (LifetimeDefinition lifetimeDefinition) {
+            if (_destroyed) {
+                lifetimeDefinition.Terminate ();
+                throw new Exception ("Cant create entity in destroyed world.");
+            }
+            if (!lifetimeDefinition.Lifetime.IsAlive) {
+                lifetimeDefinition.Terminate ();
+                throw new Exception ("Cant create entity with terminated lifetime.");
+            }
+
             int entity;
             if (_recycledEntitiesCount > 0) {
                 entity = _recycledEntities[--_recycledEntitiesCount];
                 _entities[GetRawEntityOffset (entity) + RawEntityOffsets.Gen] *= -1;
             } else {
-                // new entity.
                 if (_entitiesCount * _entitiesItemSize == _entities.Length) {
-                    // resize entities and component pools.
                     var newSize = _entitiesCount << 1;
                     Array.Resize (ref _entities, newSize * _entitiesItemSize);
+                    Array.Resize (ref _entityLifetimes, newSize);
+                    Array.Resize (ref _entityDeleting, newSize);
                     for (int i = 0, iMax = _poolsCount; i < iMax; i++) {
                         _pools[i].Resize (newSize);
                     }
@@ -171,9 +182,16 @@ namespace Leopotam.EcsLite {
                 entity = _entitiesCount++;
                 _entities[GetRawEntityOffset (entity) + RawEntityOffsets.Gen] = 1;
             }
-#if DEBUG && !LEOECSLITE_NO_SANITIZE_CHECKS
-            _leakedEntities.Add (entity);
-#endif
+
+            _entityDeleting[entity] = false;
+            _entityLifetimes[entity] = lifetimeDefinition;
+            lifetimeDefinition.Lifetime.AddAction (() => DeleteEntityFromLifetime (entity, lifetimeDefinition));
+
+            // A parent lifetime can be terminated while the child is being attached.
+            // In that case AddAction invokes the callback immediately and the entity is already gone.
+            if (!IsEntityAliveInternal (entity)) {
+                throw new Exception ("Cant create entity: lifetime was terminated during creation.");
+            }
 #if DEBUG || LEOECSLITE_WORLD_EVENTS
             for (int ii = 0, iMax = _eventListeners.Count; ii < iMax; ii++) {
                 _eventListeners[ii].OnEntityCreated (entity);
@@ -182,32 +200,60 @@ namespace Leopotam.EcsLite {
             return entity;
         }
 
+        public Lifetime GetEntityLifetime (int entity) {
+            if (!IsEntityAliveInternal (entity) || _entityLifetimes[entity] == null) {
+                throw new Exception ("Cant get lifetime of destroyed entity.");
+            }
+            return _entityLifetimes[entity].Lifetime;
+        }
+
         public void DelEntity (int entity) {
 #if DEBUG && !LEOECSLITE_NO_SANITIZE_CHECKS
             if (entity < 0 || entity >= _entitiesCount) { throw new Exception ("Cant touch destroyed entity."); }
 #endif
-            var entityOffset = GetRawEntityOffset (entity);
-            var componentsCount = _entities[entityOffset + RawEntityOffsets.ComponentsCount];
-            ref var entityGen = ref _entities[entityOffset + RawEntityOffsets.Gen];
-            if (entityGen < 0) {
+            if (!IsEntityAliveInternal (entity) || _entityDeleting[entity]) {
                 return;
             }
+            var lifetimeDefinition = _entityLifetimes[entity];
+            if (lifetimeDefinition == null) {
+                throw new Exception ("Entity lifetime is missing.");
+            }
+            lifetimeDefinition.Terminate ();
+        }
+
+        void DeleteEntityFromLifetime (int entity, LifetimeDefinition lifetimeDefinition) {
+            if (entity < 0 || entity >= _entitiesCount ||
+                !ReferenceEquals (_entityLifetimes[entity], lifetimeDefinition) ||
+                !IsEntityAliveInternal (entity) || _entityDeleting[entity]) {
+                return;
+            }
+
+            _entityDeleting[entity] = true;
+            _entityLifetimes[entity] = null;
+
+            var entityOffset = GetRawEntityOffset (entity);
+            var componentsCount = _entities[entityOffset + RawEntityOffsets.ComponentsCount];
             if (componentsCount > 0) {
-                for (var i = entityOffset + RawEntityOffsets.Components + componentsCount - 1; i >= entityOffset + RawEntityOffsets.Components; i--) {
+                for (var i = entityOffset + RawEntityOffsets.Components + componentsCount - 1;
+                     i >= entityOffset + RawEntityOffsets.Components; i--) {
                     _pools[_entities[i]].Del (entity);
                 }
-            } else {
-                entityGen = (short) (entityGen == short.MaxValue ? -1 : -(entityGen + 1));
+            }
+
+            ref var entityGen = ref _entities[entityOffset + RawEntityOffsets.Gen];
+            entityGen = (short) (entityGen == short.MaxValue ? -1 : -(entityGen + 1));
+            if (entityGen != -1) {
                 if (_recycledEntitiesCount == _recycledEntities.Length) {
                     Array.Resize (ref _recycledEntities, _recycledEntitiesCount << 1);
                 }
                 _recycledEntities[_recycledEntitiesCount++] = entity;
-#if DEBUG || LEOECSLITE_WORLD_EVENTS
-                for (int ii = 0, iMax = _eventListeners.Count; ii < iMax; ii++) {
-                    _eventListeners[ii].OnEntityDestroyed (entity);
-                }
-#endif
             }
+            _entityDeleting[entity] = false;
+#if DEBUG || LEOECSLITE_WORLD_EVENTS
+            for (int ii = 0, iMax = _eventListeners.Count; ii < iMax; ii++) {
+                _eventListeners[ii].OnEntityDestroyed (entity);
+            }
+#endif
         }
 
         [MethodImpl (MethodImplOptions.AggressiveInlining)]
